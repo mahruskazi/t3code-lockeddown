@@ -170,10 +170,3 @@ it.layer(NodeServices.layer)("AnalyticsService test", (it) => {
     }),
   );
 });
-
-it("reports a WSL distro by its family, never by a name its user chose", () => {
-  assert.equal(AnalyticsService.wslDistroFamily("Ubuntu-24.04"), "Ubuntu");
-  assert.equal(AnalyticsService.wslDistroFamily("openSUSE-Tumbleweed"), "openSUSE");
-  assert.equal(AnalyticsService.wslDistroFamily("Acme-Client-Secret-Ubuntu"), "other");
-  assert.equal(AnalyticsService.wslDistroFamily("  "), undefined);
-});

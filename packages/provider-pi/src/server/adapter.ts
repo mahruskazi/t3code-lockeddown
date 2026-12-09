@@ -1,9 +1,10 @@
+import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeUtil from "node:util";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import { readToolOutputImage } from "@t3tools/shared/toolOutput";
-import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
+import { viewedImagePreviewPath } from "@t3tools/shared/mediaPreview";
 import * as Predicate from "effect/Predicate";
 import {
   ProviderDriverKind,
@@ -25,7 +26,6 @@ import {
   type OrchestrationV2UserInputQuestion,
   type ProviderApprovalDecision,
   type ProviderInstanceId,
-  type ProviderInteractionMode,
   type MessageId,
   type OrchestrationV2ProviderTurnTokenUsage,
 } from "@t3tools/contracts";
@@ -82,11 +82,7 @@ import {
   materializePiT3McpExtension,
   resolvePiLaunchArgs,
 } from "./mcpInjection.ts";
-import {
-  PI_FILE_CHANGE_TOOLS,
-  PI_T3_INTERACTION_MODE_COMMAND,
-  PI_T3_SERVICE_TIER_COMMAND,
-} from "./mcpExtensionSource.ts";
+import { PI_FILE_CHANGE_TOOLS, PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
 import { PI_STANDARD_SERVICE_TIER } from "./modelCapabilities.ts";
 import { PI_USER_INPUT_PREFIX, piStructuredAnswers, piStructuredQuestions } from "./userInput.ts";
 import { PI_TODO_TOOL, piTodoSteps } from "./todos.ts";
@@ -104,6 +100,8 @@ const PI_REQUEST_TIMEOUT_MS = 15_000;
 const PI_SUBAGENT_ASYNC_PREFIX = "PI_SUBAGENT_ASYNC_JSON:";
 const decodePiJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 const PI_SESSION_TIMEOUT_MS = 60_000;
+/** pi refreshes an idle prompt cache only while it runs: first after 270 s, then for up to 30 minutes. */
+const PI_IDLE_CACHE_WARMING_MS = 30 * 60_000;
 const MAX_EXTENSION_STATUSES = 32;
 const MAX_EXTENSION_STATUS_KEY_LENGTH = 256;
 const MAX_EXTENSION_STATUS_TEXT_LENGTH = 4096;
@@ -169,7 +167,7 @@ const PiProviderCapabilitiesV2 = {
   planning: {
     emitsPlanUpdated: false,
     emitsTodoList: true,
-    emitsProposedPlan: true,
+    emitsProposedPlan: false,
     supportsStructuredQuestions: true,
     planDeltasHaveItemIds: false,
   },
@@ -507,6 +505,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
     openSession: Effect.fn("PiAdapterV2.openSession")(function* (
       input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
     ) {
+      if (input.runtimePolicy.interactionMode === "plan")
+        return yield* protocolError("Pi does not support dedicated Plan mode");
       const scope = yield* Effect.scope;
       const cwd = input.runtimePolicy.cwd ?? host.paths.cwd;
       const mcpSession = yield* mcpSessions.read(input.threadId);
@@ -652,6 +652,22 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           readonly emitted: Map<string, string>;
         }
       >();
+      // In-flight tool calls by toolCallId so updates/completions after their turn settles still
+      // land on the originating turn item (e.g. backgrounded nested calls via ctx.executeTool).
+      const openTools = new Map<string, ActivePiTurn>();
+      const hasOutlivedOpenTools = (providerThreadId?: OrchestrationV2ProviderThread["id"]) => {
+        const currentTurn = threadState?.activeTurn ?? null;
+        for (const toolTurn of openTools.values()) {
+          if (toolTurn === currentTurn) continue;
+          if (
+            providerThreadId === undefined ||
+            toolTurn.turnInput.providerThread.id === providerThreadId
+          ) {
+            return true;
+          }
+        }
+        return false;
+      };
       // The launch snapshot arrives before the tool result that names its run.
       let latestAsyncSnapshotRuns: ReadonlyArray<unknown> = [];
       // Pi can settle immediately after dialog response; serialize so terminal cannot overtake request resolution.
@@ -706,8 +722,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       // Pi reloads extensions (resetting the tier) on paths the adapter cannot see, so a chosen tier
       // is resent every turn; Standard sends a clear only when an earlier tier may still be set.
       let serviceTierMayBeSet = false;
-      // Resent each Plan turn for the same reason; Default clears only when Plan may still be set.
-      let planModeMayBeSet = false;
       let appliedSessionName: string | null = null;
       const outOfTurnExtensionErrors: Array<PiRpcRecord> = [];
       let lastKnownLeaf: string | null = null;
@@ -762,6 +776,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         turn: ActivePiTurn,
         messageId: MessageId,
         status: "pending" | "completed" | "cancelled",
+        atPromptStart = false,
       ) =>
         emit({
           type: "steer.updated",
@@ -770,6 +785,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           runId: turn.turnInput.runId,
           messageId,
           status,
+          ...(atPromptStart ? { atPromptStart: true } : {}),
         });
 
       const updateProviderSession =
@@ -1429,6 +1445,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         // Pi tags every phase of a call made through ctx.executeTool, such as from a codemode script.
         const parentToolCallId = recordString(event, "parentToolCallId");
         if (toolCallId === undefined) return;
+        if (phase === "end") {
+          openTools.delete(toolCallId);
+        } else if (!openTools.has(toolCallId)) {
+          openTools.set(toolCallId, turn);
+        }
         if (phase === "update" && (toolName === "bash" || toolName === "powershell")) {
           yield* emitCommandOutputDelta(turn, toolCallId, event["partialResult"]);
           return;
@@ -1551,13 +1572,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 ?.replace(/^@/, "")
                 .trim()
             : undefined;
-        const viewedImagePath =
-          readPath &&
-          readPath.length <= 4096 &&
-          !/[\r\n]/.test(readPath) &&
-          isWorkspaceImagePreviewPath(readPath)
-            ? readPath
-            : undefined;
+        const viewedImagePath = viewedImagePreviewPath(readPath);
         yield* emit({
           type: "turn_item.updated",
           driver: PI_PROVIDER,
@@ -2235,71 +2250,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         };
       });
 
-      // A Plan turn's last reply is its plan, as Pi has no plan tool of its own.
-      const emitProposedPlan = Effect.fnUntraced(function* (
-        turn: ActivePiTurn,
-        completedAt: DateTime.Utc,
-      ) {
-        const markdown = Array.from(turn.streamItems.values())
-          .filter((item) => item.kind === "assistant_message")
-          .at(-1)
-          ?.text.trim();
-        if (markdown === undefined || markdown.length === 0) return;
-        const nativeItemId = `proposed_plan:${turn.providerTurn.id}`;
-        const base = baseItemFields(turn, nativeItemId, completedAt, completedAt);
-        const planId = yield* idAllocator.allocate
-          .plan({ threadId: base.threadId, runId: base.runId, driver: PI_PROVIDER })
-          .pipe(Effect.orDie);
-        yield* emit({
-          type: "node.updated",
-          driver: PI_PROVIDER,
-          node: {
-            id: base.nodeId,
-            threadId: base.threadId,
-            runId: base.runId,
-            parentNodeId: turn.turnInput.rootNodeId,
-            rootNodeId: turn.turnInput.rootNodeId,
-            kind: "plan",
-            status: "completed",
-            countsForRun: false,
-            providerThreadId: base.providerThreadId,
-            providerTurnId: base.providerTurnId,
-            nativeItemRef: base.nativeItemRef,
-            runtimeRequestId: null,
-            checkpointScopeId: null,
-            startedAt: completedAt,
-            completedAt,
-          },
-        });
-        yield* emit({
-          type: "plan.updated",
-          driver: PI_PROVIDER,
-          plan: {
-            id: planId,
-            threadId: base.threadId,
-            runId: base.runId,
-            nodeId: base.nodeId,
-            kind: "proposed_plan",
-            status: "active",
-            markdown,
-          },
-        });
-        yield* emit({
-          type: "turn_item.updated",
-          driver: PI_PROVIDER,
-          turnItem: {
-            ...base,
-            status: "completed",
-            title: null,
-            completedAt,
-            type: "proposed_plan",
-            planId,
-            markdown,
-            streaming: false,
-          },
-        });
-      });
-
       const finalizeTurn = Effect.fnUntraced(function* (state: PiThreadState, readUsage = true) {
         const turn = state.activeTurn;
         if (turn === null) return;
@@ -2330,13 +2280,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           turn.stopTreeRefs !== undefined ? turn.stopTreeRefs : yield* captureTurnTreeRefs();
         const tokenUsage = readUsage ? yield* readTokenUsage(turn, completedAt) : undefined;
         const failure = interrupted ? null : (turn.rejectedPromptFailure ?? turn.failure);
-        if (
-          !interrupted &&
-          failure === null &&
-          turn.turnInput.runtimePolicy.interactionMode === "plan"
-        ) {
-          yield* emitProposedPlan(turn, completedAt);
-        }
         yield* emit({
           type: "provider_turn.updated",
           driver: PI_PROVIDER,
@@ -2404,7 +2347,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             failureItemOrdinal: itemOrdinal(turn, failureItemId),
             status: "failed",
             failure,
-            ...(!closed && [...piAsyncRuns.values()].some((run) => run.turn === turn)
+            ...(!closed &&
+            ([...piAsyncRuns.values()].some((run) => run.turn === turn) ||
+              [...openTools.values()].some((toolTurn) => toolTurn === turn))
               ? { childTurnsContinue: true }
               : {}),
             ...(turn.activeProviderRetry === null
@@ -2505,9 +2450,18 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         const interactiveUiRequest =
           event["type"] === "extension_ui_request" &&
           ["select", "confirm", "input", "editor"].includes(String(event["method"]));
+        // Updates/completions for an already-open tool call belong to its originating turn even
+        // after that turn settled or while a later native wake is buffered.
+        const openToolCallId =
+          event["type"] === "tool_execution_update" || event["type"] === "tool_execution_end"
+            ? recordString(event, "toolCallId")
+            : undefined;
+        const openToolTurn =
+          openToolCallId === undefined ? undefined : openTools.get(openToolCallId);
         if (
           threadState?.activeTurn === null &&
           pendingWake !== null &&
+          openToolTurn === undefined &&
           !interactiveUiRequest &&
           !String(event["type"]).startsWith("t3.") &&
           event["type"] !== "response"
@@ -2577,7 +2531,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             }
             const readSteer = role === "user" ? turn?.unreadSteers.shift() : undefined;
             if (turn !== null && readSteer !== undefined) {
-              yield* emitSteerStatus(turn, readSteer, "completed");
+              yield* emitSteerStatus(turn, readSteer, "completed", true);
             }
             return;
           }
@@ -2649,12 +2603,16 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               yield* emitToolItem(turn, event, "start");
             }
             return;
-          case "tool_execution_update":
-            if (turn !== null) yield* emitToolItem(turn, event, "update");
+          case "tool_execution_update": {
+            const targetTurn = openToolTurn ?? turn;
+            if (targetTurn !== null) yield* emitToolItem(targetTurn, event, "update");
             return;
-          case "tool_execution_end":
-            if (turn !== null) yield* emitToolItem(turn, event, "end");
+          }
+          case "tool_execution_end": {
+            const targetTurn = openToolTurn ?? turn;
+            if (targetTurn !== null) yield* emitToolItem(targetTurn, event, "end");
             return;
+          }
           case "compaction_start": {
             if (turn === null) return;
             turn.settleProbeGeneration += 1;
@@ -3110,6 +3068,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 state.activeTurn === null &&
                 pendingWake === null &&
                 piAsyncRuns.size === 0 &&
+                openTools.size === 0 &&
                 pendingPrompts.size === 0 &&
                 !nativeCompacting &&
                 !registrationInProgress &&
@@ -3117,6 +3076,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 extensionStatusReset === null &&
                 pendingPromptResponsesDrained === null;
               closed = true;
+              openTools.clear();
               if (pendingPromptResponsesDrained !== null)
                 yield* Deferred.fail(
                   pendingPromptResponsesDrained,
@@ -3623,23 +3583,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         }
       });
 
-      const applyInteractionMode = Effect.fnUntraced(function* (
-        interactionMode: ProviderInteractionMode,
-      ) {
-        const plan = interactionMode === "plan";
-        if (!plan && !planModeMayBeSet) return;
-        planModeMayBeSet = true;
-        const result = yield* request({
-          type: "prompt",
-          message: `/${PI_T3_INTERACTION_MODE_COMMAND} ${plan ? "plan" : "default"}`,
-        });
-        const disposition = recordString(result, "disposition");
-        if (disposition !== undefined && disposition !== "handled") {
-          return yield* protocolError("T3 Code's Pi extension did not apply the interaction mode");
-        }
-        planModeMayBeSet = plan;
-      });
-
       const resolvePromptPayload = Effect.fnUntraced(function* (
         text: string,
         attachments: ReadonlyArray<ChatAttachment>,
@@ -3659,7 +3602,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             images.push({
               type: "image",
               data: Buffer.from(bytes).toString("base64"),
-              mimeType: attachment.mimeType,
+              mimeType: imageMimeTypeFromBytes(bytes) ?? attachment.mimeType,
             });
           }
         }
@@ -3673,14 +3616,19 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         get providerSession() {
           return sessionEntity;
         },
+        canResumeAfterRestart: true,
+        idleTimeoutMs: PI_IDLE_CACHE_WARMING_MS,
         events: Stream.fromQueue(events),
         backgroundTasksEndWithProcess: true,
-        // An async pi-subagents run dies with the Pi process, so the session stays loaded for it.
-        hasPendingBackgroundWork: Effect.sync(() => pendingWake !== null || piAsyncRuns.size > 0),
+        // An async pi-subagents run or outlived open tool dies with the Pi process, so the session stays loaded.
+        hasPendingBackgroundWork: Effect.sync(
+          () => pendingWake !== null || piAsyncRuns.size > 0 || hasOutlivedOpenTools(),
+        ),
         hasPendingBackgroundWorkForThread: (providerThread, probe) =>
           Effect.sync(
             () =>
               (pendingWake !== null && pendingWake.state.providerThread.id === providerThread.id) ||
+              hasOutlivedOpenTools(providerThread.id) ||
               (probe?.includeSubagents === true &&
                 [...piAsyncRuns.values()].some(
                   (run) => run.turn.turnInput.providerThread.id === providerThread.id,
@@ -3732,6 +3680,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           }),
         startTurn: Effect.fn("PiAdapter.startTurn")(
           function* (turnInput) {
+            if (turnInput.runtimePolicy.interactionMode === "plan")
+              return yield* protocolError("Pi does not support dedicated Plan mode");
             if (registrationInProgress)
               return yield* protocolError("Cannot start a Pi turn during registration");
             if (rollbackBarrier !== null)
@@ -3761,7 +3711,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               turnInput.message.createdBy === "agent" &&
               turnInput.message.creationSource === "provider";
             if (!continuation) yield* applySelection(turnInput.modelSelection);
-            yield* applyInteractionMode(turnInput.runtimePolicy.interactionMode);
             if (turnInput.appThread.title !== appliedSessionName) {
               yield* request({
                 type: "set_session_name",
