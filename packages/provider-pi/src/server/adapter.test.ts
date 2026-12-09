@@ -57,10 +57,7 @@ import {
 } from "./adapter.ts";
 import { makePiRpcConnection, type PiRpcRecord } from "./rpc.ts";
 import { loadMcpBridge } from "./mcpBridge.testkit.ts";
-import {
-  PI_T3_INTERACTION_MODE_COMMAND,
-  PI_T3_SERVICE_TIER_COMMAND,
-} from "./mcpExtensionSource.ts";
+import { PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
 import { PI_USER_INPUT_PREFIX } from "./userInput.ts";
 import { turnItemOutputText } from "../../../client-runtime/src/work-log/itemDetail.ts";
 
@@ -693,6 +690,48 @@ const startTurn = Effect.fnUntraced(function* (
 });
 
 describe("PiAdapterV2", () => {
+  it.effect("rejects unsupported Plan mode before opening a session or starting a turn", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const adapter = yield* makeAdapter(fake);
+      const planPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        ...runtimePolicy,
+        interactionMode: "plan",
+      });
+      const error = yield* adapter
+        .openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy: planPolicy,
+        })
+        .pipe(Effect.flip);
+      assert.match(error.message, /does not support dedicated Plan mode/);
+      assert.isEmpty(fake.allRequests());
+
+      const { runtime } = yield* openRuntime(fake);
+      const thread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      const turnError = yield* startTurn(
+        runtime,
+        thread,
+        "default",
+        [],
+        "Plan request",
+        undefined,
+        1,
+        THREAD_ID,
+        false,
+        planPolicy,
+      ).pipe(Effect.flip);
+      assert.include(turnError.cause, { detail: "Pi does not support dedicated Plan mode" });
+      assert.isFalse(fake.allRequests().some((request) => request["type"] === "prompt"));
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect(
     "replaces keyed extension statuses while idle without producing conversation items",
     () =>
@@ -1988,78 +2027,6 @@ describe("PiAdapterV2", () => {
           `/${PI_T3_SERVICE_TIER_COMMAND} priority`,
           `/${PI_T3_SERVICE_TIER_COMMAND} ultrafast`,
           `/${PI_T3_SERVICE_TIER_COMMAND}`,
-        ],
-      );
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect("applies Plan mode per turn and shows a Plan turn's reply as its proposed plan", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const { runtime, takeEvent } = yield* openRuntime(fake);
-      const providerThread = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      const plan = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
-        ...runtimePolicy,
-        interactionMode: "plan",
-      });
-      const turn = (ordinal: number, policy: typeof runtimePolicy, reply: string) =>
-        Effect.gen(function* () {
-          yield* startTurn(
-            runtime,
-            providerThread,
-            "default",
-            [],
-            `Turn ${ordinal}`,
-            undefined,
-            ordinal,
-            THREAD_ID,
-            false,
-            policy,
-          );
-          while (String((yield* fake.takeRequest("prompt"))["message"]).startsWith("/")) {}
-          yield* fake.emit({ type: "agent_start" });
-          yield* fake.emit({ type: "message_start", message: { role: "assistant" } });
-          yield* fake.emit({
-            type: "message_update",
-            assistantMessageEvent: { type: "text_end", contentIndex: 0, content: reply },
-          });
-          yield* fake.emit({ type: "agent_end", messages: [], willRetry: false });
-          yield* fake.emit({ type: "agent_settled" });
-          return yield* takeEvent(
-            (event) =>
-              event.type === "turn.terminal" ||
-              (event.type === "turn_item.updated" && event.turnItem.type === "proposed_plan"),
-          );
-        });
-
-      assert.equal((yield* turn(1, runtimePolicy, "Hi")).type, "turn.terminal");
-      const proposed = yield* turn(2, plan, "1. Read the code\n2. Change it");
-      assert.isTrue(
-        proposed.type === "turn_item.updated" &&
-          proposed.turnItem.type === "proposed_plan" &&
-          proposed.turnItem.markdown === "1. Read the code\n2. Change it",
-      );
-      yield* takeEvent((event) => event.type === "turn.terminal");
-      yield* turn(3, plan, "Still planning");
-      yield* takeEvent((event) => event.type === "turn.terminal");
-      assert.equal((yield* turn(4, runtimePolicy, "Done")).type, "turn.terminal");
-      assert.equal((yield* turn(5, runtimePolicy, "Done")).type, "turn.terminal");
-      assert.deepEqual(
-        fake
-          .allRequests()
-          .flatMap((request) =>
-            String(request["message"]).startsWith(`/${PI_T3_INTERACTION_MODE_COMMAND}`)
-              ? [request["message"]]
-              : [],
-          ),
-        [
-          `/${PI_T3_INTERACTION_MODE_COMMAND} plan`,
-          `/${PI_T3_INTERACTION_MODE_COMMAND} plan`,
-          `/${PI_T3_INTERACTION_MODE_COMMAND} default`,
         ],
       );
     }).pipe(Effect.scoped, Effect.provide(layerTest)),

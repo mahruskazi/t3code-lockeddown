@@ -26,7 +26,6 @@ import {
   type OrchestrationV2UserInputQuestion,
   type ProviderApprovalDecision,
   type ProviderInstanceId,
-  type ProviderInteractionMode,
   type MessageId,
   type OrchestrationV2ProviderTurnTokenUsage,
 } from "@t3tools/contracts";
@@ -83,11 +82,7 @@ import {
   materializePiT3McpExtension,
   resolvePiLaunchArgs,
 } from "./mcpInjection.ts";
-import {
-  PI_FILE_CHANGE_TOOLS,
-  PI_T3_INTERACTION_MODE_COMMAND,
-  PI_T3_SERVICE_TIER_COMMAND,
-} from "./mcpExtensionSource.ts";
+import { PI_FILE_CHANGE_TOOLS, PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
 import { PI_STANDARD_SERVICE_TIER } from "./modelCapabilities.ts";
 import { PI_USER_INPUT_PREFIX, piStructuredAnswers, piStructuredQuestions } from "./userInput.ts";
 import { PI_TODO_TOOL, piTodoSteps } from "./todos.ts";
@@ -172,7 +167,7 @@ const PiProviderCapabilitiesV2 = {
   planning: {
     emitsPlanUpdated: false,
     emitsTodoList: true,
-    emitsProposedPlan: true,
+    emitsProposedPlan: false,
     supportsStructuredQuestions: true,
     planDeltasHaveItemIds: false,
   },
@@ -510,6 +505,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
     openSession: Effect.fn("PiAdapterV2.openSession")(function* (
       input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
     ) {
+      if (input.runtimePolicy.interactionMode === "plan")
+        return yield* protocolError("Pi does not support dedicated Plan mode");
       const scope = yield* Effect.scope;
       const cwd = input.runtimePolicy.cwd ?? host.paths.cwd;
       const mcpSession = yield* mcpSessions.read(input.threadId);
@@ -725,8 +722,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       // Pi reloads extensions (resetting the tier) on paths the adapter cannot see, so a chosen tier
       // is resent every turn; Standard sends a clear only when an earlier tier may still be set.
       let serviceTierMayBeSet = false;
-      // Resent each Plan turn for the same reason; Default clears only when Plan may still be set.
-      let planModeMayBeSet = false;
       let appliedSessionName: string | null = null;
       const outOfTurnExtensionErrors: Array<PiRpcRecord> = [];
       let lastKnownLeaf: string | null = null;
@@ -2255,71 +2250,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         };
       });
 
-      // A Plan turn's last reply is its plan, as Pi has no plan tool of its own.
-      const emitProposedPlan = Effect.fnUntraced(function* (
-        turn: ActivePiTurn,
-        completedAt: DateTime.Utc,
-      ) {
-        const markdown = Array.from(turn.streamItems.values())
-          .filter((item) => item.kind === "assistant_message")
-          .at(-1)
-          ?.text.trim();
-        if (markdown === undefined || markdown.length === 0) return;
-        const nativeItemId = `proposed_plan:${turn.providerTurn.id}`;
-        const base = baseItemFields(turn, nativeItemId, completedAt, completedAt);
-        const planId = yield* idAllocator.allocate
-          .plan({ threadId: base.threadId, runId: base.runId, driver: PI_PROVIDER })
-          .pipe(Effect.orDie);
-        yield* emit({
-          type: "node.updated",
-          driver: PI_PROVIDER,
-          node: {
-            id: base.nodeId,
-            threadId: base.threadId,
-            runId: base.runId,
-            parentNodeId: turn.turnInput.rootNodeId,
-            rootNodeId: turn.turnInput.rootNodeId,
-            kind: "plan",
-            status: "completed",
-            countsForRun: false,
-            providerThreadId: base.providerThreadId,
-            providerTurnId: base.providerTurnId,
-            nativeItemRef: base.nativeItemRef,
-            runtimeRequestId: null,
-            checkpointScopeId: null,
-            startedAt: completedAt,
-            completedAt,
-          },
-        });
-        yield* emit({
-          type: "plan.updated",
-          driver: PI_PROVIDER,
-          plan: {
-            id: planId,
-            threadId: base.threadId,
-            runId: base.runId,
-            nodeId: base.nodeId,
-            kind: "proposed_plan",
-            status: "active",
-            markdown,
-          },
-        });
-        yield* emit({
-          type: "turn_item.updated",
-          driver: PI_PROVIDER,
-          turnItem: {
-            ...base,
-            status: "completed",
-            title: null,
-            completedAt,
-            type: "proposed_plan",
-            planId,
-            markdown,
-            streaming: false,
-          },
-        });
-      });
-
       const finalizeTurn = Effect.fnUntraced(function* (state: PiThreadState, readUsage = true) {
         const turn = state.activeTurn;
         if (turn === null) return;
@@ -2350,13 +2280,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           turn.stopTreeRefs !== undefined ? turn.stopTreeRefs : yield* captureTurnTreeRefs();
         const tokenUsage = readUsage ? yield* readTokenUsage(turn, completedAt) : undefined;
         const failure = interrupted ? null : (turn.rejectedPromptFailure ?? turn.failure);
-        if (
-          !interrupted &&
-          failure === null &&
-          turn.turnInput.runtimePolicy.interactionMode === "plan"
-        ) {
-          yield* emitProposedPlan(turn, completedAt);
-        }
         yield* emit({
           type: "provider_turn.updated",
           driver: PI_PROVIDER,
@@ -3660,23 +3583,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         }
       });
 
-      const applyInteractionMode = Effect.fnUntraced(function* (
-        interactionMode: ProviderInteractionMode,
-      ) {
-        const plan = interactionMode === "plan";
-        if (!plan && !planModeMayBeSet) return;
-        planModeMayBeSet = true;
-        const result = yield* request({
-          type: "prompt",
-          message: `/${PI_T3_INTERACTION_MODE_COMMAND} ${plan ? "plan" : "default"}`,
-        });
-        const disposition = recordString(result, "disposition");
-        if (disposition !== undefined && disposition !== "handled") {
-          return yield* protocolError("T3 Code's Pi extension did not apply the interaction mode");
-        }
-        planModeMayBeSet = plan;
-      });
-
       const resolvePromptPayload = Effect.fnUntraced(function* (
         text: string,
         attachments: ReadonlyArray<ChatAttachment>,
@@ -3774,6 +3680,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           }),
         startTurn: Effect.fn("PiAdapter.startTurn")(
           function* (turnInput) {
+            if (turnInput.runtimePolicy.interactionMode === "plan")
+              return yield* protocolError("Pi does not support dedicated Plan mode");
             if (registrationInProgress)
               return yield* protocolError("Cannot start a Pi turn during registration");
             if (rollbackBarrier !== null)
@@ -3803,7 +3711,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               turnInput.message.createdBy === "agent" &&
               turnInput.message.creationSource === "provider";
             if (!continuation) yield* applySelection(turnInput.modelSelection);
-            yield* applyInteractionMode(turnInput.runtimePolicy.interactionMode);
             if (turnInput.appThread.title !== appliedSessionName) {
               yield* request({
                 type: "set_session_name",

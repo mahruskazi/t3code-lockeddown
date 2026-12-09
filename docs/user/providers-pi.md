@@ -18,7 +18,6 @@ Run your existing [Pi](https://pi.dev) (**0.84.3+**, Node.js **22.19+**) install
 - **Skills & extensions**: Pi user and trusted project skills appear in `$`. Extension `select`, `confirm`, `input`, and `editor` dialogs render in the composer, notifications appear in the activity log, and status text appears near the composer.
 - **Subagents**: T3 Code's `delegate_task` creates full child threads; Pi's example `subagent` extension also displays task progress/results (read-only).
 - **Checklists**: An extension's `todo_write` tool, taking Claude's TodoWrite shape (`{ todos: [{ content, status }] }`), shows as the thread's checklist.
-- **Plan mode**: Pi gets T3 Code's planning instructions, edits and writes are refused, and other tools that are not read-only ask first, even with **Full access**. The turn's final reply appears as the proposed plan.
 
 ## Permission modes
 
