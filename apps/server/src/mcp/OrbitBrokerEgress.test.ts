@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Real sockets, to observe what the transport sends.
+// oxlint-disable effecttsgo/node-builtin-import -- Real sockets, to observe what the transport sends.
 import * as NodeHttp from "node:http";
 import * as NodeModule from "node:module";
 import type * as NodeNet from "node:net";
