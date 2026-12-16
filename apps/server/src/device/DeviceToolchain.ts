@@ -1,4 +1,5 @@
 import type { DeviceToolVersions } from "@t3tools/contracts";
+import { directoryCandidateNames } from "@t3tools/shared/directoryEntries";
 /**
  * Pinned installs of `expo-device-hub` and `agent-device` under `<baseDir>/tools/<name>/<version>`,
  * counted only with both the entry file and a sentinel naming the version.
@@ -163,7 +164,8 @@ export const deviceToolVersions = Effect.fn("DeviceToolchain.versions")(function
   const path = yield* Path.Path;
   const inspect = Effect.fn("DeviceToolchain.inspect")(function* (spec: ToolSpec) {
     const directory = path.join(baseDir, "tools", spec.name);
-    const names = yield* fs.readDirectory(directory).pipe(
+    const names = yield* fs.readDirectoryEntries(directory).pipe(
+      Effect.map(directoryCandidateNames),
       Effect.catchIf(
         (error) => error.reason._tag === "NotFound",
         () => Effect.succeed([]),

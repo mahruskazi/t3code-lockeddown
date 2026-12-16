@@ -26,7 +26,7 @@ const checkAgainst = (body: unknown, status = 200) =>
     for (const name of ["update-available", "update-not-available"]) {
       yield* updater.on(name, (...args: ReadonlyArray<unknown>) => events.push({ name, args }));
     }
-    const result = yield* Effect.result(updater.checkForUpdates);
+    const result = yield* Effect.result(updater.checkForUpdates(false));
     return { events, result };
   }).pipe(Effect.scoped);
 

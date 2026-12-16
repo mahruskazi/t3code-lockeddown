@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalFetch:off globalDate:off -- Implements electron-updater's imperative, event-emitting API at the Electron boundary, like ElectronUpdater.make.
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-fetch, effecttsgo/global-date -- Implements electron-updater's imperative, event-emitting API at the Electron boundary, like ElectronUpdater.make.
 // [fork:lockdown] Fork macOS builds are ad-hoc signed, which Squirrel.Mac refuses to install, so
 // this implements ElectronUpdater for the fork's main-build release and swaps the bundle itself.
 // Only FORK_MAIN_BUILD_FEED_URL is read; a build installs after its sha256, codesign, bundle id
@@ -275,14 +275,20 @@ export function make(options: { readonly fileKey: string; readonly feedUrl?: str
     }),
     setFullChangelog: ignore,
     setDisableDifferentialDownload: ignore,
-    checkForUpdates: Effect.tryPromise({
-      try: check,
-      catch: (cause) => new ElectronUpdater.ElectronUpdaterCheckForUpdatesError({ channel, cause }),
+    // Manual installs only change how AppImage builds update; fork builds are macOS.
+    checkForUpdates: Effect.fn("ElectronForkUpdater.checkForUpdates")(function (_manualInstall) {
+      return Effect.tryPromise({
+        try: check,
+        catch: (cause) =>
+          new ElectronUpdater.ElectronUpdaterCheckForUpdatesError({ channel, cause }),
+      });
     }),
     downloadUpdate: Effect.tryPromise({
       try: download,
       catch: (cause) => new ElectronUpdater.ElectronUpdaterDownloadUpdateError({ channel, cause }),
     }),
+    // Download already verified and staged the build, so install has nothing to prepare.
+    prepareInstall: Effect.void,
     quitAndInstall: Effect.fn("ElectronForkUpdater.quitAndInstall")(function ({
       isSilent,
       isForceRunAfter,
